@@ -6,10 +6,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: openclaw-2026-9-4-oci-single-run
-  cancel-in-progress: false
-
 env:
   IMAGE_REPOSITORY: ghcr.io/openclaw/openclaw
   IMAGE_VERSION: 2026.9.4
