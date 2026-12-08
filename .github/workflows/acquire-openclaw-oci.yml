@@ -128,60 +128,11 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          cleanup_on_error() {
-            gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y >/dev/null 2>&1 || true
-          }
-          trap cleanup_on_error ERR
-          mapfile -t assets < <(find work/delivery -maxdepth 1 -type f -print | sort)
-          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          deadline="$(date -u -d '+24 hours' +%Y-%m-%dT%H:%M:%SZ)"
-          {
-            echo '# TEMPORARY DRAFT · NEVER PUBLISH'
-            echo
-            echo "Official image: \`$IMAGE_REPOSITORY@$INDEX_DIGEST\`"
-            echo 'Platform: `linux/amd64`'
-            echo "Created: \`$created\`"
-            echo "Delete no later than: \`$deadline\`"
-            echo
-            echo 'Assets (SHA-256, local size):'
-            echo '```text'
-            while read -r hash path; do
-              printf '%s  %s  %s bytes\n' "$hash" "$(basename "$path")" "$(stat -c '%s' "$path")"
-            done < work/ASSET_SHA256SUMS
-            echo '```'
-            echo
-            echo 'The image was not imported, installed or executed.'
-          } > work/RELEASE_NOTES.md
-          gh release create "$RELEASE_TAG" "${assets[@]}" \
-            --repo "$GITHUB_REPOSITORY" --draft \
-            --title 'TEMPORARY · OpenClaw 2026.9.4 linux/amd64 OCI' \
-            --notes-file work/RELEASE_NOTES.md
-          release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
-          test "$(jq -r '.draft' <<<"$release_json")" = "true"
-          test "$(jq -r '.prerelease' <<<"$release_json")" = "false"
-          test "$(jq -r '.published_at' <<<"$release_json")" = "null"
-          test "$(jq '.assets | length' <<<"$release_json")" -eq "${#assets[@]}"
-          for file in "${assets[@]}"; do
-            name="$(basename "$file")"
-            size="$(stat -c '%s' "$file")"
-            hash="$(sha256sum "$file" | awk '{print $1}')"
-            api_size="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .size' <<<"$release_json")"
-            api_digest="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .digest' <<<"$release_json")"
-            test "$api_size" -eq "$size"
-            test "$api_digest" = "sha256:$hash"
-            asset_url="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$release_json")"
-            anon_code="$(curl -sS -o /dev/null -w '%{http_code}' "$asset_url")"
-            case "$anon_code" in 302|403|404) ;; *) echo "Draft asset unexpectedly anonymous: HTTP $anon_code" >&2; exit 31;; esac
-          done
-          url="$(jq -er '.html_url | select(startswith("https://github.com/"))' <<<"$release_json")"
-          jq -n --arg status PASS --arg url "$url" --arg created "$created" --arg deadline "$deadline" \
-            --argjson releaseId "$(jq '.id' <<<"$release_json")" \
-            --argjson assets "$(jq '.assets | map({name,size,digest,id})' <<<"$release_json")" \
-            '{status:$status,draft:true,publishedAt:null,url:$url,createdUtc:$created,deleteNoLaterThanUtc:$deadline,releaseId:$releaseId,assets:$assets}' \
-            > work/FINAL_DELIVERY.json
-          echo "url=$url" >> "$GITHUB_OUTPUT"
-          echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
-          trap - ERR
+          # Creates an empty draft first, discovers it independently through the
+          # releases API, uploads each asset, then fetches the release by ID.
+          # Every failure emits a sanitized ::error annotation retrievable via
+          # the check-run annotations API before fail-closed cleanup runs.
+          python3 scripts/create_verify_draft_release.py
 
       - name: Publish operator summary only
         shell: bash
