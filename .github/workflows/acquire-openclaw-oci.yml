@@ -1,0 +1,224 @@
+name: Acquire verified OpenClaw OCI once
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openclaw-2026-9-4-oci-single-run
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: ghcr.io/openclaw/openclaw
+  IMAGE_VERSION: 2026.9.4
+  INDEX_DIGEST: sha256:cc596b846506a5f4cfcee111394a2725f375f01cca2ebb492a161fd1b747f101
+  TARGET_PLATFORM: linux/amd64
+  RELEASE_TAG: temporary-openclaw-2026.9.4-linux-amd64
+  OCI_NAME: openclaw-2026.9.4-linux-amd64.oci.tar
+
+jobs:
+  acquire:
+    name: Verify, export and stage draft release
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+    steps:
+      - name: Check out technical metadata
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Fail-closed preflight
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_ACTIONS" = "true"
+          test "$RUNNER_OS" = "Linux"
+          test "$RUNNER_ARCH" = "X64"
+          test "$EXPECTED_RUNNER_ENVIRONMENT" = "github-hosted"
+          repo_json="$(gh api "repos/$GITHUB_REPOSITORY")"
+          test "$(jq -r '.visibility' <<<"$repo_json")" = "public"
+          test "$(jq -r '.private' <<<"$repo_json")" = "false"
+          test "$(jq -r '.owner.login' <<<"$repo_json")" = "$GITHUB_REPOSITORY_OWNER"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release/tag already exists; a second acquisition is forbidden." >&2
+            exit 20
+          fi
+          free_bytes="$(df --output=avail -B1 "$GITHUB_WORKSPACE" | tail -1 | tr -d ' ')"
+          test "$free_bytes" -ge 7516192768
+          python3 scripts/dlp_scan.py . --json-out preflight-dlp.json
+          mkdir -p work/evidence work/inventories work/bundle work/delivery
+
+      - name: Install registry copy tool in the ephemeral runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo --version | tee work/evidence/SKOPEO_VERSION.txt
+
+      - name: Verify index and select linux amd64 manifest
+        id: source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          skopeo inspect --raw "docker://$IMAGE_REPOSITORY@$INDEX_DIGEST" > work/evidence/SOURCE_INDEX.json
+          observed="sha256:$(sha256sum work/evidence/SOURCE_INDEX.json | awk '{print $1}')"
+          test "$observed" = "$INDEX_DIGEST"
+          count="$(jq '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and ((.platform.variant // "") == ""))] | length' work/evidence/SOURCE_INDEX.json)"
+          test "$count" -eq 1
+          manifest_digest="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and ((.platform.variant // "") == "")) | .digest' work/evidence/SOURCE_INDEX.json)"
+          skopeo inspect --raw "docker://$IMAGE_REPOSITORY@$manifest_digest" > work/evidence/SOURCE_MANIFEST.json
+          test "sha256:$(sha256sum work/evidence/SOURCE_MANIFEST.json | awk '{print $1}')" = "$manifest_digest"
+          printf '%s\n' "$manifest_digest" > work/evidence/SELECTED_MANIFEST_DIGEST.txt
+          echo "manifest_digest=$manifest_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Export exact OCI archive without running the image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          skopeo copy --preserve-digests --override-os linux --override-arch amd64 \
+            "docker://$IMAGE_REPOSITORY@$INDEX_DIGEST" \
+            "oci-archive:work/$OCI_NAME:openclaw-$IMAGE_VERSION-linux-amd64"
+          test -s "work/$OCI_NAME"
+
+      - name: Verify OCI identity, platform, blobs and inventories
+        id: inventory
+        shell: bash
+        env:
+          MANIFEST_DIGEST: ${{ steps.source.outputs.manifest_digest }}
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/build_inventories.py \
+            --archive "work/$OCI_NAME" \
+            --out work/inventories \
+            --index-digest "$INDEX_DIGEST" \
+            --manifest-digest "$MANIFEST_DIGEST" | tee work/evidence/INVENTORY_VERIFICATION.json
+          revision="$(jq -er '.revision' work/inventories/SOURCE_IDENTITY.json)"
+          gh api "repos/openclaw/openclaw/commits/$revision" > work/evidence/OFFICIAL_SOURCE_COMMIT.json
+          test "$(jq -r '.sha' work/evidence/OFFICIAL_SOURCE_COMMIT.json)" = "$revision"
+          test "$(jq -r '.commit.verification.verified' work/evidence/OFFICIAL_SOURCE_COMMIT.json)" = "true"
+          printf '%s\n' 'https://github.com/openclaw/openclaw' > work/evidence/OFFICIAL_SOURCE_URL.txt
+          printf '%s\n' 'https://ghcr.io/v2/openclaw/openclaw/manifests/sha256:cc596b846506a5f4cfcee111394a2725f375f01cca2ebb492a161fd1b747f101' > work/evidence/OFFICIAL_REGISTRY_REFERENCE.txt
+
+      - name: Build bounded delivery asset or parts
+        id: assets
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cp "work/$OCI_NAME" work/bundle/
+          cp -a work/inventories work/bundle/
+          cp -a work/evidence work/bundle/
+          (cd work/bundle && find . -type f -print0 | sort -z | xargs -0 sha256sum > CONTENT_SHA256SUMS)
+          python3 scripts/dlp_scan.py . work/bundle/evidence work/bundle/inventories --json-out work/bundle/DLP_REPORT.json
+          tar --sort=name --mtime='UTC 2026-12-08' --owner=0 --group=0 --numeric-owner \
+            -C work/bundle -cf work/openclaw-2026.9.4-linux-amd64-bundle.tar .
+          total="$(stat -c '%s' work/openclaw-2026.9.4-linux-amd64-bundle.tar)"
+          two_gib=$((2 * 1024 * 1024 * 1024))
+          eight_gib=$((8 * 1024 * 1024 * 1024))
+          test "$total" -le "$eight_gib"
+          if test "$total" -lt "$two_gib"; then
+            mv work/openclaw-2026.9.4-linux-amd64-bundle.tar work/delivery/
+          else
+            split -b 2147483647 --numeric-suffixes=1 --suffix-length=2 \
+              work/openclaw-2026.9.4-linux-amd64-bundle.tar \
+              work/delivery/openclaw-2026.9.4-linux-amd64-bundle.tar.part-
+            rm work/openclaw-2026.9.4-linux-amd64-bundle.tar
+          fi
+          mapfile -t files < <(find work/delivery -maxdepth 1 -type f -print | sort)
+          test "${#files[@]}" -ge 1
+          test "${#files[@]}" -le 4
+          sum=0
+          : > work/ASSET_SHA256SUMS
+          for file in "${files[@]}"; do
+            size="$(stat -c '%s' "$file")"
+            test "$size" -lt "$two_gib"
+            sum=$((sum + size))
+            sha256sum "$file" >> work/ASSET_SHA256SUMS
+          done
+          test "$sum" -le "$eight_gib"
+          echo "asset_count=${#files[@]}" >> "$GITHUB_OUTPUT"
+          echo "asset_total_bytes=$sum" >> "$GITHUB_OUTPUT"
+
+      - name: Create and independently verify draft release
+        id: release
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cleanup_on_error() {
+            gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y >/dev/null 2>&1 || true
+          }
+          trap cleanup_on_error ERR
+          mapfile -t assets < <(find work/delivery -maxdepth 1 -type f -print | sort)
+          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          deadline="$(date -u -d '+24 hours' +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo '# TEMPORARY DRAFT · NEVER PUBLISH'
+            echo
+            echo "Official image: \`$IMAGE_REPOSITORY@$INDEX_DIGEST\`"
+            echo 'Platform: `linux/amd64`'
+            echo "Created: \`$created\`"
+            echo "Delete no later than: \`$deadline\`"
+            echo
+            echo 'Assets (SHA-256, local size):'
+            echo '```text'
+            while read -r hash path; do
+              printf '%s  %s  %s bytes\n' "$hash" "$(basename "$path")" "$(stat -c '%s' "$path")"
+            done < work/ASSET_SHA256SUMS
+            echo '```'
+            echo
+            echo 'The image was not imported, installed or executed.'
+          } > work/RELEASE_NOTES.md
+          gh release create "$RELEASE_TAG" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --draft \
+            --title 'TEMPORARY · OpenClaw 2026.9.4 linux/amd64 OCI' \
+            --notes-file work/RELEASE_NOTES.md
+          release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
+          test "$(jq -r '.draft' <<<"$release_json")" = "true"
+          test "$(jq -r '.prerelease' <<<"$release_json")" = "false"
+          test "$(jq -r '.published_at' <<<"$release_json")" = "null"
+          test "$(jq '.assets | length' <<<"$release_json")" -eq "${#assets[@]}"
+          for file in "${assets[@]}"; do
+            name="$(basename "$file")"
+            size="$(stat -c '%s' "$file")"
+            hash="$(sha256sum "$file" | awk '{print $1}')"
+            api_size="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .size' <<<"$release_json")"
+            api_digest="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .digest' <<<"$release_json")"
+            test "$api_size" -eq "$size"
+            test "$api_digest" = "sha256:$hash"
+            asset_url="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$release_json")"
+            anon_code="$(curl -sS -o /dev/null -w '%{http_code}' "$asset_url")"
+            case "$anon_code" in 302|403|404) ;; *) echo "Draft asset unexpectedly anonymous: HTTP $anon_code" >&2; exit 31;; esac
+          done
+          url="$(jq -er '.html_url | select(startswith("https://github.com/"))' <<<"$release_json")"
+          jq -n --arg status PASS --arg url "$url" --arg created "$created" --arg deadline "$deadline" \
+            --argjson releaseId "$(jq '.id' <<<"$release_json")" \
+            --argjson assets "$(jq '.assets | map({name,size,digest,id})' <<<"$release_json")" \
+            '{status:$status,draft:true,publishedAt:null,url:$url,createdUtc:$created,deleteNoLaterThanUtc:$deadline,releaseId:$releaseId,assets:$assets}' \
+            > work/FINAL_DELIVERY.json
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
+          trap - ERR
+
+      - name: Publish operator summary only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          {
+            echo '## Verified draft release ready'
+            echo
+            echo "- Draft URL: ${{ steps.release.outputs.url }}"
+            echo "- Delete no later than: ${{ steps.release.outputs.deadline }}"
+            echo "- Assets: ${{ steps.assets.outputs.asset_count }}"
+            echo "- Total bytes: ${{ steps.assets.outputs.asset_total_bytes }}"
+            echo '- Cost target: €0 (public repository, standard GitHub-hosted runner)'
+            echo '- Image execution/import/install: none'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back draft release after any failed prior step
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y >/dev/null 2>&1 || true
