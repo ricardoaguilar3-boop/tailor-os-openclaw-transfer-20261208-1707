@@ -110,36 +110,18 @@ jobs:
           cp "work/$OCI_NAME" work/bundle/
           cp -a work/inventories work/bundle/
           cp -a work/evidence work/bundle/
+          python3 scripts/dlp_scan.py work/bundle/evidence work/bundle/inventories \
+            --json-out work/bundle/DLP_REPORT.json
           (cd work/bundle && find . -type f -print0 | sort -z | xargs -0 sha256sum > CONTENT_SHA256SUMS)
-          python3 scripts/dlp_scan.py . work/bundle/evidence work/bundle/inventories --json-out work/bundle/DLP_REPORT.json
           tar --sort=name --mtime='UTC 2026-12-08' --owner=0 --group=0 --numeric-owner \
             -C work/bundle -cf work/openclaw-2026.9.4-linux-amd64-bundle.tar .
-          total="$(stat -c '%s' work/openclaw-2026.9.4-linux-amd64-bundle.tar)"
-          two_gib=$((2 * 1024 * 1024 * 1024))
-          eight_gib=$((8 * 1024 * 1024 * 1024))
-          test "$total" -le "$eight_gib"
-          if test "$total" -lt "$two_gib"; then
-            mv work/openclaw-2026.9.4-linux-amd64-bundle.tar work/delivery/
-          else
-            split -b 2147483647 --numeric-suffixes=1 --suffix-length=2 \
-              work/openclaw-2026.9.4-linux-amd64-bundle.tar \
-              work/delivery/openclaw-2026.9.4-linux-amd64-bundle.tar.part-
-            rm work/openclaw-2026.9.4-linux-amd64-bundle.tar
-          fi
-          mapfile -t files < <(find work/delivery -maxdepth 1 -type f -print | sort)
-          test "${#files[@]}" -ge 1
-          test "${#files[@]}" -le 4
-          sum=0
-          : > work/ASSET_SHA256SUMS
-          for file in "${files[@]}"; do
-            size="$(stat -c '%s' "$file")"
-            test "$size" -lt "$two_gib"
-            sum=$((sum + size))
-            sha256sum "$file" >> work/ASSET_SHA256SUMS
-          done
-          test "$sum" -le "$eight_gib"
-          echo "asset_count=${#files[@]}" >> "$GITHUB_OUTPUT"
-          echo "asset_total_bytes=$sum" >> "$GITHUB_OUTPUT"
+          python3 scripts/package_assets.py \
+            --archive work/openclaw-2026.9.4-linux-amd64-bundle.tar \
+            --delivery-dir work/delivery \
+            --checksums work/ASSET_SHA256SUMS \
+            --json-out work/ASSET_PACKAGE.json
+          echo "asset_count=$(jq -r '.assetCount' work/ASSET_PACKAGE.json)" >> "$GITHUB_OUTPUT"
+          echo "asset_total_bytes=$(jq -r '.sourceBytes' work/ASSET_PACKAGE.json)" >> "$GITHUB_OUTPUT"
 
       - name: Create and independently verify draft release
         id: release
