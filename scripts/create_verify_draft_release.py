@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Create, upload and independently verify one GitHub draft release.
+"""Create and verify one GitHub draft release by direct response identity.
 
-Fail-closed diagnostics are emitted as a GitHub Actions error annotation, which is
-recoverable through the check-run annotations API even when signed job logs are
-unavailable. The script never prints tokens or authorization headers.
+The create response is the source of release ``id`` and ``upload_url``. No release
+listing is used. Failures are recorded and annotated before rollback, with phase,
+application code, HTTP status when available, and a sanitized error. Tokens and
+Authorization headers are never printed or placed in subprocess arguments.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -21,14 +23,16 @@ from typing import Any
 TWO_GIB = 2 * 1024 * 1024 * 1024
 MAX_ASSETS = 4
 TITLE = "TEMPORARY · OpenClaw 2026.9.4 linux/amd64 OCI"
+API_VERSION = "2022-11-28"
 
 
 class ReleaseFailure(RuntimeError):
-    def __init__(self, code: str, phase: str, detail: str, exit_code: int = 1):
+    def __init__(self, code: str, phase: str, detail: str, *, http_status: int | None = None, exit_code: int = 1):
         super().__init__(detail)
         self.code = code
         self.phase = phase
         self.detail = detail
+        self.http_status = http_status
         self.exit_code = exit_code
 
 
@@ -47,13 +51,16 @@ class Context:
     step_summary: pathlib.Path | None
     output_file: pathlib.Path | None
     create_attempted: bool = False
+    create_confirmed: bool = False
+    release_id: int | None = None
 
 
 def sanitize(text: str) -> str:
     value = text.replace("\x00", "")
-    token = os.environ.get("GH_TOKEN", "")
-    if token:
-        value = value.replace(token, "[REDACTED_TOKEN]")
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(name, "")
+        if token:
+            value = value.replace(token, "[REDACTED_TOKEN]")
     patterns = [
         (r"(?i)(authorization\s*:\s*)(?:bearer|token)\s+\S+", r"\1[REDACTED]"),
         (r"\bgithub_pat_[A-Za-z0-9_]+\b", "[REDACTED_GITHUB_TOKEN]"),
@@ -63,31 +70,11 @@ def sanitize(text: str) -> str:
     for pattern, replacement in patterns:
         value = re.sub(pattern, replacement, value)
     value = " ".join(value.split())
-    return value[:1800] if value else "no stderr returned"
+    return value[:1800] if value else "no response detail"
 
 
 def annotation_escape(text: str) -> str:
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-
-def run(command: list[str], phase: str, code: str, *, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(command, text=True, capture_output=True, check=False)
-    if proc.returncode not in ok:
-        detail = sanitize(proc.stderr or proc.stdout)
-        raise ReleaseFailure(code, phase, detail, proc.returncode)
-    return proc
-
-
-def load_json(raw: str, phase: str, code: str) -> Any:
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ReleaseFailure(code, phase, f"invalid JSON at byte {exc.pos}") from exc
-
-
-def require(condition: bool, code: str, phase: str, detail: str) -> None:
-    if not condition:
-        raise ReleaseFailure(code, phase, detail)
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -96,6 +83,72 @@ def sha256(path: pathlib.Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def require(condition: bool, code: str, phase: str, detail: str, *, http_status: int | None = None) -> None:
+    if not condition:
+        raise ReleaseFailure(code, phase, detail, http_status=http_status)
+
+
+def parse_included_response(stdout: str) -> tuple[int | None, str]:
+    """Parse the final HTTP response emitted by ``gh api --include``."""
+    lines = stdout.splitlines(keepends=True)
+    starts: list[tuple[int, int]] = []
+    for index, line in enumerate(lines):
+        match = re.match(r"^HTTP/\S+\s+(\d{3})(?:\s|$)", line)
+        if match:
+            starts.append((index, int(match.group(1))))
+    if not starts:
+        return None, stdout
+    start, status = starts[-1]
+    body_start = start + 1
+    while body_start < len(lines) and lines[body_start].strip():
+        body_start += 1
+    if body_start < len(lines):
+        body_start += 1
+    return status, "".join(lines[body_start:])
+
+
+def api_request(
+    endpoint: str,
+    method: str,
+    phase: str,
+    code: str,
+    expected: tuple[int, ...],
+    *,
+    input_text: str | None = None,
+    input_path: pathlib.Path | None = None,
+    content_type: str | None = None,
+    expect_json: bool = True,
+) -> tuple[int, Any]:
+    command = [
+        "gh", "api", "--include", "--method", method,
+        "-H", "Accept: application/vnd.github+json",
+        "-H", f"X-GitHub-Api-Version: {API_VERSION}",
+    ]
+    if content_type:
+        command.extend(["-H", f"Content-Type: {content_type}"])
+    if input_path is not None:
+        command.extend(["--input", str(input_path)])
+    elif input_text is not None:
+        command.extend(["--input", "-"])
+    command.append(endpoint)
+    proc = subprocess.run(command, input=input_text, text=True, capture_output=True, check=False)
+    status, body = parse_included_response(proc.stdout)
+    if proc.returncode != 0 or status not in expected:
+        detail = sanitize(body or proc.stderr or proc.stdout)
+        if status is None:
+            detail = f"http=unknown; {detail}"
+        else:
+            detail = f"http={status}; {detail}"
+        raise ReleaseFailure(code, phase, detail, http_status=status, exit_code=proc.returncode or 1)
+    if not expect_json:
+        return status, None
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise ReleaseFailure(f"{code}_JSON_INVALID", phase, f"http={status}; invalid JSON at byte {exc.pos}", http_status=status) from exc
+    return status, data
 
 
 def read_assets(ctx: Context) -> list[pathlib.Path]:
@@ -132,10 +185,8 @@ def write_notes(ctx: Context, assets: list[pathlib.Path], created: str, deadline
         checksums[pathlib.Path(raw_path).name] = digest
     lines = [
         "# TEMPORARY DRAFT · NEVER PUBLISH", "",
-        f"Official image: `{ctx.image}@{ctx.digest}`",
-        "Platform: `linux/amd64`",
-        f"Created: `{created}`",
-        f"Delete no later than: `{deadline}`", "",
+        f"Official image: `{ctx.image}@{ctx.digest}`", "Platform: `linux/amd64`",
+        f"Created: `{created}`", f"Delete no later than: `{deadline}`", "",
         "Assets (SHA-256, local size):", "```text",
     ]
     for path in assets:
@@ -145,23 +196,13 @@ def write_notes(ctx: Context, assets: list[pathlib.Path], created: str, deadline
     ctx.notes.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def release_list(ctx: Context) -> list[dict[str, Any]]:
-    proc = run(
-        ["gh", "api", f"repos/{ctx.repo}/releases?per_page=100"],
-        "DISCOVER_DRAFT_BY_LIST", "RELEASE_LIST_API_FAILED",
-    )
-    data = load_json(proc.stdout, "DISCOVER_DRAFT_BY_LIST", "RELEASE_LIST_JSON_INVALID")
-    require(isinstance(data, list), "RELEASE_LIST_NOT_ARRAY", "DISCOVER_DRAFT_BY_LIST", type(data).__name__)
-    return data
-
-
-def validate_release_shape(release: dict[str, Any], ctx: Context, asset_count: int, phase: str) -> None:
+def validate_release_shape(release: dict[str, Any], ctx: Context, asset_count: int, phase: str, expected_id: int) -> None:
+    require(release.get("id") == expected_id, "GET_RELEASE_ID_MISMATCH", phase, f"observed={release.get('id')!r} expected={expected_id}")
     require(release.get("tag_name") == ctx.tag, "RELEASE_TAG_MISMATCH", phase, f"observed={release.get('tag_name')!r}")
     require(release.get("draft") is True, "RELEASE_NOT_DRAFT", phase, f"draft={release.get('draft')!r}")
     require(release.get("prerelease") is False, "RELEASE_IS_PRERELEASE", phase, f"prerelease={release.get('prerelease')!r}")
     require(release.get("published_at") is None, "RELEASE_ALREADY_PUBLISHED", phase, f"published_at={release.get('published_at')!r}")
     require(release.get("target_commitish") == ctx.target, "RELEASE_TARGET_MISMATCH", phase, f"observed={release.get('target_commitish')!r}")
-    require(isinstance(release.get("id"), int), "RELEASE_ID_INVALID", phase, f"id={release.get('id')!r}")
     assets = release.get("assets")
     require(isinstance(assets, list), "REMOTE_ASSETS_NOT_ARRAY", phase, type(assets).__name__)
     names = [item.get("name") if isinstance(item, dict) else None for item in assets]
@@ -169,38 +210,62 @@ def validate_release_shape(release: dict[str, Any], ctx: Context, asset_count: i
     require(len(assets) == asset_count, "REMOTE_ASSET_COUNT_MISMATCH", phase, f"observed={len(assets)} expected={asset_count}")
 
 
-def emit_failure(ctx: Context, failure: ReleaseFailure, cleanup: dict[str, Any]) -> None:
-    record = {
-        "schema": "tailor-os-ph04-draft-release-diagnostic-v1",
-        "status": "FAIL",
-        "code": failure.code,
-        "phase": failure.phase,
-        "exitCode": failure.exit_code,
-        "sanitizedError": sanitize(failure.detail),
-        "cleanup": cleanup,
+def diagnostic_record(failure: ReleaseFailure, cleanup: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema": "tailor-os-ph04-direct-draft-id-diagnostic-v1",
+        "status": "FAIL", "code": failure.code, "phase": failure.phase,
+        "httpStatus": failure.http_status, "exitCode": failure.exit_code,
+        "sanitizedError": sanitize(failure.detail), "cleanup": cleanup,
+        "evidenceBeforeRollback": True,
         "recoverableVia": "check-run annotations API",
     }
+
+
+def persist_diagnostic(ctx: Context, record: dict[str, Any], title: str) -> None:
     ctx.diagnostic_json.parent.mkdir(parents=True, exist_ok=True)
     ctx.diagnostic_json.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    summary = json.dumps(record, sort_keys=True, separators=(",", ":"))
-    print(f"::error title=PH04_DRAFT_RELEASE_FAILURE::{annotation_escape(summary)}", file=sys.stderr)
+    compact = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    print(f"::error title={title}::{annotation_escape(compact)}", file=sys.stderr)
     if ctx.step_summary:
         with ctx.step_summary.open("a", encoding="utf-8") as handle:
-            handle.write("## PH-04 draft release failure (sanitized)\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
+            handle.write(f"## {title} (sanitized)\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
 
 
 def cleanup(ctx: Context) -> dict[str, Any]:
     if not ctx.create_attempted:
         return {"attempted": False, "reason": "release creation was not attempted"}
-    proc = subprocess.run(
-        ["gh", "release", "delete", ctx.tag, "--repo", ctx.repo, "--cleanup-tag", "-y"],
-        text=True, capture_output=True, check=False,
-    )
-    return {
-        "attempted": True,
-        "exitCode": proc.returncode,
-        "sanitizedError": sanitize(proc.stderr) if proc.returncode else "",
-    }
+    if not ctx.create_confirmed:
+        return {"attempted": False, "reason": "release creation did not return HTTP 201; no owned resource identity"}
+    result: dict[str, Any] = {"attempted": True, "releaseId": ctx.release_id, "releaseDelete": None, "tagDelete": None}
+    if ctx.release_id is not None:
+        try:
+            status, _ = api_request(
+                f"repos/{ctx.repo}/releases/{ctx.release_id}", "DELETE", "CLEANUP_RELEASE_BY_ID",
+                "CLEANUP_RELEASE_DELETE_FAILED", (204,), expect_json=False,
+            )
+            result["releaseDelete"] = {"httpStatus": status, "status": "PASS"}
+        except ReleaseFailure as failure:
+            result["releaseDelete"] = {"httpStatus": failure.http_status, "status": "FAIL", "sanitizedError": sanitize(failure.detail)}
+    else:
+        proc = subprocess.run(
+            ["gh", "release", "delete", ctx.tag, "--repo", ctx.repo, "--cleanup-tag", "-y"],
+            text=True, capture_output=True, check=False,
+        )
+        result["releaseDelete"] = {
+            "fallbackByTag": True, "exitCode": proc.returncode,
+            "status": "PASS" if proc.returncode == 0 else "FAIL",
+            "sanitizedError": sanitize(proc.stderr) if proc.returncode else "",
+        }
+    encoded_tag = urllib.parse.quote(ctx.tag, safe="")
+    try:
+        status, _ = api_request(
+            f"repos/{ctx.repo}/git/refs/tags/{encoded_tag}", "DELETE", "CLEANUP_TAG_REF",
+            "CLEANUP_TAG_DELETE_FAILED", (204, 404), expect_json=False,
+        )
+        result["tagDelete"] = {"httpStatus": status, "status": "PASS"}
+    except ReleaseFailure as failure:
+        result["tagDelete"] = {"httpStatus": failure.http_status, "status": "FAIL", "sanitizedError": sanitize(failure.detail)}
+    return result
 
 
 def execute(ctx: Context) -> dict[str, Any]:
@@ -210,39 +275,51 @@ def execute(ctx: Context) -> dict[str, Any]:
     deadline = (now + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
     write_notes(ctx, assets, created, deadline)
 
-    before = [item for item in release_list(ctx) if item.get("tag_name") == ctx.tag]
-    require(not before, "RELEASE_PREEXISTS", "REMOTE_PREFLIGHT", f"matching={len(before)}")
-
+    payload = {
+        "tag_name": ctx.tag, "target_commitish": ctx.target, "name": TITLE,
+        "body": ctx.notes.read_text(encoding="utf-8"), "draft": True, "prerelease": False,
+    }
     ctx.create_attempted = True
-    run(
-        ["gh", "release", "create", ctx.tag, "--repo", ctx.repo, "--draft", "--target", ctx.target,
-         "--title", TITLE, "--notes-file", str(ctx.notes)],
-        "CREATE_EMPTY_DRAFT", "GH_RELEASE_CREATE_FAILED",
+    status, created_release = api_request(
+        f"repos/{ctx.repo}/releases", "POST", "CREATE_DRAFT_BY_API", "CREATE_RELEASE_HTTP_STATUS", (201,),
+        input_text=json.dumps(payload, sort_keys=True, separators=(",", ":")),
     )
+    ctx.create_confirmed = True
+    require(isinstance(created_release, dict), "CREATE_RESPONSE_NOT_OBJECT", "VALIDATE_CREATE_RESPONSE", type(created_release).__name__, http_status=status)
+    release_id = created_release.get("id")
+    require(isinstance(release_id, int) and release_id > 0, "CREATE_RESPONSE_ID_MISSING", "VALIDATE_CREATE_RESPONSE", f"id={release_id!r}", http_status=status)
+    ctx.release_id = release_id
+    upload_url = created_release.get("upload_url")
+    require(isinstance(upload_url, str) and upload_url, "CREATE_RESPONSE_UPLOAD_URL_MISSING", "VALIDATE_CREATE_RESPONSE", repr(upload_url), http_status=status)
+    upload_base = upload_url.split("{", 1)[0]
+    parsed = urllib.parse.urlparse(upload_base)
+    require(parsed.scheme == "https" and parsed.hostname == "uploads.github.com", "CREATE_RESPONSE_UPLOAD_URL_INVALID", "VALIDATE_CREATE_RESPONSE", sanitize(upload_base), http_status=status)
+    validate_release_shape(created_release, ctx, 0, "VALIDATE_CREATE_RESPONSE", release_id)
 
-    matches = [item for item in release_list(ctx) if item.get("tag_name") == ctx.tag]
-    require(len(matches) == 1, "DRAFT_DISCOVERY_CARDINALITY", "DISCOVER_DRAFT_BY_LIST", f"matching={len(matches)}")
-    created_release = matches[0]
-    validate_release_shape(created_release, ctx, 0, "VERIFY_EMPTY_DRAFT")
-    release_id = created_release["id"]
+    _, empty_release = api_request(
+        f"repos/{ctx.repo}/releases/{release_id}", "GET", "GET_CREATED_DRAFT_BY_ID", "GET_RELEASE_HTTP_STATUS", (200,),
+    )
+    require(isinstance(empty_release, dict), "GET_RELEASE_NOT_OBJECT", "GET_CREATED_DRAFT_BY_ID", type(empty_release).__name__, http_status=200)
+    validate_release_shape(empty_release, ctx, 0, "GET_CREATED_DRAFT_BY_ID", release_id)
 
+    uploaded: list[dict[str, Any]] = []
     for index, asset in enumerate(assets, start=1):
-        run(
-            ["gh", "release", "upload", ctx.tag, str(asset), "--repo", ctx.repo],
-            f"UPLOAD_ASSET_{index}", "GH_RELEASE_UPLOAD_FAILED",
+        endpoint = upload_base + "?" + urllib.parse.urlencode({"name": asset.name})
+        upload_status, uploaded_asset = api_request(
+            endpoint, "POST", f"UPLOAD_ASSET_{index}_BY_CREATE_URL", "ASSET_UPLOAD_HTTP_STATUS", (201,),
+            input_path=asset, content_type="application/octet-stream",
         )
+        require(isinstance(uploaded_asset, dict), "UPLOAD_RESPONSE_NOT_OBJECT", f"UPLOAD_ASSET_{index}_BY_CREATE_URL", type(uploaded_asset).__name__, http_status=upload_status)
+        require(uploaded_asset.get("name") == asset.name, "UPLOAD_RESPONSE_NAME_MISMATCH", f"UPLOAD_ASSET_{index}_BY_CREATE_URL", repr(uploaded_asset.get("name")), http_status=upload_status)
+        uploaded.append(uploaded_asset)
 
-    proc = run(
-        ["gh", "api", f"repos/{ctx.repo}/releases/{release_id}"],
-        "FETCH_RELEASE_BY_ID", "RELEASE_BY_ID_API_FAILED",
+    _, release = api_request(
+        f"repos/{ctx.repo}/releases/{release_id}", "GET", "GET_FINAL_DRAFT_BY_ID", "GET_FINAL_RELEASE_HTTP_STATUS", (200,),
     )
-    release = load_json(proc.stdout, "FETCH_RELEASE_BY_ID", "RELEASE_BY_ID_JSON_INVALID")
-    require(isinstance(release, dict), "RELEASE_BY_ID_NOT_OBJECT", "FETCH_RELEASE_BY_ID", type(release).__name__)
-    validate_release_shape(release, ctx, len(assets), "VERIFY_FINAL_DRAFT")
+    require(isinstance(release, dict), "GET_FINAL_RELEASE_NOT_OBJECT", "GET_FINAL_DRAFT_BY_ID", type(release).__name__, http_status=200)
+    validate_release_shape(release, ctx, len(assets), "VERIFY_FINAL_DRAFT", release_id)
 
     remote_assets = release["assets"]
-    names = [item.get("name") for item in remote_assets]
-    require(len(names) == len(set(names)), "REMOTE_ASSET_NAME_DUPLICATE", "VERIFY_FINAL_DRAFT", repr(names))
     by_name = {item.get("name"): item for item in remote_assets}
     for asset in assets:
         remote = by_name.get(asset.name)
@@ -253,29 +330,24 @@ def execute(ctx: Context) -> dict[str, Any]:
         require(digest == f"sha256:{sha256(asset)}", "REMOTE_ASSET_DIGEST_MISMATCH", "VERIFY_FINAL_DRAFT", asset.name)
         url = remote.get("browser_download_url")
         require(isinstance(url, str) and url.startswith("https://github.com/"), "REMOTE_ASSET_URL_INVALID", "VERIFY_FINAL_DRAFT", asset.name)
-        anon = run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", url], "VERIFY_ANONYMOUS_DENIAL", "ANONYMOUS_PROBE_FAILED")
-        code = anon.stdout.strip()
-        require(code in {"302", "403", "404"}, "DRAFT_ASSET_ANONYMOUSLY_ACCESSIBLE", "VERIFY_ANONYMOUS_DENIAL", f"http={code}")
+        proc = subprocess.run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", url], text=True, capture_output=True, check=False)
+        require(proc.returncode == 0, "ANONYMOUS_PROBE_FAILED", "VERIFY_ANONYMOUS_DENIAL", sanitize(proc.stderr), http_status=None)
+        anon_status = int(proc.stdout.strip()) if proc.stdout.strip().isdigit() else None
+        require(anon_status in {302, 403, 404}, "DRAFT_ASSET_ANONYMOUSLY_ACCESSIBLE", "VERIFY_ANONYMOUS_DENIAL", f"http={anon_status}", http_status=anon_status)
 
     url = release.get("html_url")
     require(isinstance(url, str) and url.startswith("https://github.com/"), "RELEASE_URL_INVALID", "VERIFY_FINAL_DRAFT", repr(url))
     result = {
-        "schema": "tailor-os-ph04-final-delivery-v2",
-        "status": "PASS",
-        "draft": True,
-        "publishedAt": None,
-        "url": url,
-        "createdUtc": created,
-        "deleteNoLaterThanUtc": deadline,
-        "releaseId": release_id,
-        "targetCommitish": ctx.target,
+        "schema": "tailor-os-ph04-final-delivery-v3", "status": "PASS", "draft": True,
+        "publishedAt": None, "url": url, "createdUtc": created, "deleteNoLaterThanUtc": deadline,
+        "releaseId": release_id, "createHttpStatus": 201, "targetCommitish": ctx.target,
         "assets": [{key: item.get(key) for key in ("name", "size", "digest", "id")} for item in remote_assets],
     }
     ctx.final_json.parent.mkdir(parents=True, exist_ok=True)
     ctx.final_json.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if ctx.output_file:
         with ctx.output_file.open("a", encoding="utf-8") as handle:
-            handle.write(f"url={url}\ndeadline={deadline}\n")
+            handle.write(f"url={url}\ndeadline={deadline}\nrelease_id={release_id}\n")
     return result
 
 
@@ -285,7 +357,6 @@ def context_from_env() -> Context:
         if not value:
             raise ReleaseFailure("REQUIRED_ENV_MISSING", "LOCAL_PREFLIGHT", name)
         return value
-
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     output = os.environ.get("GITHUB_OUTPUT")
     return Context(
@@ -310,19 +381,27 @@ def main() -> int:
     except ReleaseFailure as failure:
         if ctx is None:
             fallback = pathlib.Path(os.environ.get("RELEASE_DIAGNOSTIC", "work/DRAFT_RELEASE_DIAGNOSTIC.json"))
-            record = {"schema": "tailor-os-ph04-draft-release-diagnostic-v1", "status": "FAIL", "code": failure.code, "phase": failure.phase, "exitCode": failure.exit_code, "sanitizedError": sanitize(failure.detail), "cleanup": {"attempted": False}, "recoverableVia": "check-run annotations API"}
+            record = diagnostic_record(failure, {"attempted": False})
             fallback.parent.mkdir(parents=True, exist_ok=True)
             fallback.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            print(f"::error title=PH04_DRAFT_RELEASE_FAILURE::{annotation_escape(json.dumps(record, sort_keys=True, separators=(',', ':')))}", file=sys.stderr)
+            print(f"::error title=PH04_DIRECT_DRAFT_ID_FAILURE::{annotation_escape(json.dumps(record, sort_keys=True, separators=(',', ':')))}", file=sys.stderr)
         else:
-            emit_failure(ctx, failure, cleanup(ctx))
+            pre_cleanup = diagnostic_record(failure, {"attempted": False, "status": "PENDING"})
+            persist_diagnostic(ctx, pre_cleanup, "PH04_DIRECT_DRAFT_ID_FAILURE")
+            cleanup_result = cleanup(ctx)
+            final_record = diagnostic_record(failure, cleanup_result)
+            ctx.diagnostic_json.write_text(json.dumps(final_record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            compact = json.dumps({"schema": final_record["schema"], "code": failure.code, "cleanup": cleanup_result}, sort_keys=True, separators=(",", ":"))
+            print(f"::notice title=PH04_DIRECT_DRAFT_ID_CLEANUP::{annotation_escape(compact)}", file=sys.stderr)
         return failure.exit_code if 1 <= failure.exit_code <= 125 else 1
     except Exception as exc:
         failure = ReleaseFailure("UNEXPECTED_LOCAL_EXCEPTION", "UNEXPECTED", sanitize(str(exc)))
         if ctx is not None:
-            emit_failure(ctx, failure, cleanup(ctx))
+            persist_diagnostic(ctx, diagnostic_record(failure, {"attempted": False, "status": "PENDING"}), "PH04_DIRECT_DRAFT_ID_FAILURE")
+            final_record = diagnostic_record(failure, cleanup(ctx))
+            ctx.diagnostic_json.write_text(json.dumps(final_record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         else:
-            print(f"::error title=PH04_DRAFT_RELEASE_FAILURE::{annotation_escape(sanitize(str(exc)))}", file=sys.stderr)
+            print(f"::error title=PH04_DIRECT_DRAFT_ID_FAILURE::{annotation_escape(sanitize(str(exc)))}", file=sys.stderr)
         return 1
 
 

@@ -128,10 +128,10 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          # Creates an empty draft first, discovers it independently through the
-          # releases API, uploads each asset, then fetches the release by ID.
-          # Every failure emits a sanitized ::error annotation retrievable via
-          # the check-run annotations API before fail-closed cleanup runs.
+          # POST creates the draft and returns its id and upload_url. The script
+          # uses those values directly, validates the object by GET /releases/{id},
+          # uploads each asset through upload_url, and never lists releases.
+          # Every failure persists and emits phase/code/HTTP/error before rollback.
           python3 scripts/create_verify_draft_release.py
 
       - name: Publish operator summary only
