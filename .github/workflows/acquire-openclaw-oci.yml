@@ -25,7 +25,6 @@ jobs:
     timeout-minutes: 70
     env:
       GH_TOKEN: ${{ github.token }}
-      EXPECTED_RUNNER_ENVIRONMENT: ${{ runner.environment }}
     steps:
       - name: Check out technical metadata
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -37,7 +36,7 @@ jobs:
           test "$GITHUB_ACTIONS" = "true"
           test "$RUNNER_OS" = "Linux"
           test "$RUNNER_ARCH" = "X64"
-          test "$EXPECTED_RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
           repo_json="$(gh api "repos/$GITHUB_REPOSITORY")"
           test "$(jq -r '.visibility' <<<"$repo_json")" = "public"
           test "$(jq -r '.private' <<<"$repo_json")" = "false"
